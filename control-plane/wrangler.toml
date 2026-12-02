@@ -1,0 +1,61 @@
+name = "soselhost-control-plane"
+main = "src/index.ts"
+compatibility_date = "2024-06-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Environment variables (set via wrangler secret put or dashboard)
+# [vars]
+# ENVIRONMENT = "production"
+
+# D1 Database
+[[d1_databases]]
+binding = "DB"
+database_name = "soselhost"
+database_id = "your-database-id-here" # Replace after creating D1 database
+
+# R2 Bucket for backups
+[[r2_buckets]]
+binding = "BACKUPS_BUCKET"
+bucket_name = "soselhost-backups"
+preview_bucket_name = "soselhost-backups-preview"
+
+# Durable Objects
+[[durable_objects.bindings]]
+name = "AGENT_SESSION"
+class_name = "AgentSession"
+
+[[durable_objects.bindings]]
+name = "SERVER_CONSOLE"
+class_name = "ServerConsole"
+
+[[durable_objects.bindings]]
+name = "MIGRATION_COORDINATOR"
+class_name = "MigrationCoordinator"
+
+# KV for sessions, rate limiting
+[[kv_namespaces]]
+binding = "SESSIONS_KV"
+id = "your-kv-namespace-id"
+preview_id = "your-preview-kv-namespace-id"
+
+[[kv_namespaces]]
+binding = "RATE_LIMIT_KV"
+id = "your-rate-limit-kv-id"
+preview_id = "your-preview-rate-limit-kv-id"
+
+# Secrets (set via: wrangler secret put SECRET_NAME)
+# JWT_SECRET
+# PLAYIT_API_KEY
+# R2_ACCESS_KEY_ID
+# R2_SECRET_ACCESS_KEY
+# DATABASE_URL (for Neon/Turso)
+
+[build]
+command = "npm run build"
+
+[dev]
+port = 8787
+host = "localhost"
+
+[observability]
+enabled = true

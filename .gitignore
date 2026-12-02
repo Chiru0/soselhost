@@ -1,0 +1,61 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build outputs
+dist/
+build/
+*.exe
+agent/soselhost-agent
+control-plane/.wrangler/
+web/.next/
+web/out/
+
+# Environment files
+.env
+.env.local
+.env.production
+*.env
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Database
+*.db
+*.sqlite
+
+# Test coverage
+coverage/
+*.lcov
+
+# Temporary files
+*.tmp
+*.temp
+.tmp/
+
+# Agent specific
+agent/bin/
+agent/vendor/
+agent/*.pid
+
+# Control plane
+control-plane/dist/
+
+# Web
+web/.turbo/
+web/.vercel/
+
+# Backup files
+*.bak
+*~

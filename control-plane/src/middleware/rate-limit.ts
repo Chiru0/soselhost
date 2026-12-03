@@ -3,82 +3,114 @@ import { createMiddleware } from 'hono/factory';
 import { HTTPException } from 'hono/http-exception';
 import type { CloudflareBindings } from '../types/env.js';
 
-const DEFAULT_LIMIT = 100; // requests per window
-const DEFAULT_WINDOW_MS = 60 * 1000; // 1 minute
-const AUTH_LIMIT = 10; // auth endpoints stricter
-const AUTH_WINDOW_MS = 60 * 1000; // 1 minute
-
 interface RateLimitConfig {
-  limit: number;
   windowMs: number;
-  keyPrefix: string;
+  maxRequests: number;
+  keyPrefix?: string;
 }
 
-const ENDPOINT_CONFIGS: Record<string, RateLimitConfig> = {
-  '/api/v1/auth/login': { limit: AUTH_LIMIT, windowMs: AUTH_WINDOW_MS, keyPrefix: 'auth:login' },
-  '/api/v1/auth/register': { limit: 5, windowMs: 60 * 60 * 1000, keyPrefix: 'auth:register' }, // 5 per hour
-  '/api/v1/auth/refresh': { limit: 20, windowMs: 60 * 1000, keyPrefix: 'auth:refresh' },
-  '/api/v1/servers': { limit: 50, windowMs: 60 * 1000, keyPrefix: 'servers' },
-  '/api/v1/hosts': { limit: 50, windowMs: 60 * 1000, keyPrefix: 'hosts' },
-  '/api/v1/backups': { limit: 30, windowMs: 60 * 1000, keyPrefix: 'backups' },
-  '/api/v1/migrations': { limit: 10, windowMs: 60 * 1000, keyPrefix: 'migrations' },
+const defaultLimits: Record<string, RateLimitConfig> = {
+  '/api/v1/auth/login': { windowMs: 15 * 60 * 1000, maxRequests: 10 },
+  '/api/v1/auth/register': { windowMs: 60 * 60 * 1000, maxRequests: 5 },
+  '/api/v1/auth/refresh': { windowMs: 15 * 60 * 1000, maxRequests: 20 },
+  '/api/v1/servers': { windowMs: 60 * 1000, maxRequests: 100 },
+  '/api/v1/servers/:serverId/action': { windowMs: 60 * 1000, maxRequests: 30 },
+  '/api/v1/servers/:serverId/console': { windowMs: 60 * 1000, maxRequests: 60 },
+  '/api/v1/hosts': { windowMs: 60 * 1000, maxRequests: 50 },
+  '/api/v1/backups': { windowMs: 60 * 1000, maxRequests: 20 },
+  '/api/v1/migrations': { windowMs: 60 * 1000, maxRequests: 10 },
+  'default': { windowMs: 60 * 1000, maxRequests: 100 },
 };
 
-function getConfig(path: string): RateLimitConfig {
-  for (const [pattern, config] of Object.entries(ENDPOINT_CONFIGS)) {
-    if (path.startsWith(pattern)) return config;
-  }
-  return { limit: DEFAULT_LIMIT, windowMs: DEFAULT_WINDOW_MS, keyPrefix: 'default' };
-}
-
 export const rateLimitMiddleware = createMiddleware<{ Bindings: CloudflareBindings }>(async (c, next) => {
-  const config = getConfig(c.req.path);
+  const path = c.req.path;
+  const method = c.req.method;
 
-  // Get client identifier
-  const ip = c.req.header('CF-Connecting-IP') || c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() || 'unknown';
-  const userId = c.get('userId') as string | undefined;
-  const key = userId ? `${config.keyPrefix}:user:${userId}` : `${config.keyPrefix}:ip:${ip}`;
+  // Skip rate limiting for health checks
+  if (path.startsWith('/health')) {
+    await next();
+    return;
+  }
+
+  // Find matching rate limit config
+  let config = defaultLimits.default;
+  for (const [pattern, limit] of Object.entries(defaultLimits)) {
+    if (matchPath(path, pattern)) {
+      config = limit;
+      break;
+    }
+  }
+
+  // Get client identifier (IP + User ID if authenticated)
+  const ip = c.req.header('CF-Connecting-IP') || c.req.header('X-Forwarded-For') || 'unknown';
+  const user = c.get('user');
+  const key = `${config.keyPrefix || 'ratelimit'}:${user?.sub || ip}:${path}`;
 
   const kv = c.env.RATE_LIMIT_KV;
+  if (!kv) {
+    // No KV binding, skip rate limiting
+    await next();
+    return;
+  }
+
   const now = Date.now();
   const windowStart = now - config.windowMs;
 
-  // Get current count
-  const current = await kv.get(key, 'json') as { count: number; windowStart: number } | null;
+  try {
+    // Get current count
+    const current = await kv.get(key, { type: 'json' }) as { count: number; windowStart: number } | null;
 
-  let count = 0;
-  let currentWindowStart = now;
+    let count = 1;
+    let currentWindowStart = now;
 
-  if (current && current.windowStart > windowStart) {
-    count = current.count;
-    currentWindowStart = current.windowStart;
-  } else {
-    currentWindowStart = now;
-  }
+    if (current && current.windowStart > windowStart) {
+      count = current.count + 1;
+      currentWindowStart = current.windowStart;
+    }
 
-  // Check limit
-  if (count >= config.limit) {
-    const retryAfter = Math.ceil((currentWindowStart + config.windowMs - now) / 1000);
-    throw new HTTPException(429, {
-      message: 'Rate limit exceeded',
-      headers: {
-        'Retry-After': retryAfter.toString(),
-        'X-RateLimit-Limit': config.limit.toString(),
-        'X-RateLimit-Remaining': '0',
-        'X-RateLimit-Reset': Math.ceil((currentWindowStart + config.windowMs) / 1000).toString(),
-      },
+    // Check limit
+    if (count > config.maxRequests) {
+      const retryAfter = Math.ceil((currentWindowStart + config.windowMs - now) / 1000);
+      throw new HTTPException(429, {
+        message: 'Rate limit exceeded',
+        res: new Response(JSON.stringify({ error: 'Rate limit exceeded', retryAfter }), {
+          status: 429,
+          headers: {
+            'Content-Type': 'application/json',
+            'Retry-After': retryAfter.toString(),
+            'X-RateLimit-Limit': config.maxRequests.toString(),
+            'X-RateLimit-Remaining': '0',
+            'X-RateLimit-Reset': Math.ceil((currentWindowStart + config.windowMs) / 1000).toString(),
+          },
+        }),
+      });
+    }
+
+    // Store updated count
+    await kv.put(key, JSON.stringify({ count, windowStart: currentWindowStart }), {
+      expirationTtl: Math.ceil(config.windowMs / 1000) + 60,
     });
+
+    // Add rate limit headers
+    c.header('X-RateLimit-Limit', config.maxRequests.toString());
+    c.header('X-RateLimit-Remaining', (config.maxRequests - count).toString());
+    c.header('X-RateLimit-Reset', Math.ceil((currentWindowStart + config.windowMs) / 1000).toString());
+
+    await next();
+  } catch (err) {
+    if (err instanceof HTTPException) throw err;
+    // On KV error, allow request (fail open)
+    await next();
   }
-
-  // Increment
-  await kv.put(key, JSON.stringify({ count: count + 1, windowStart: currentWindowStart }), {
-    expirationTtl: Math.ceil(config.windowMs / 1000) + 10,
-  });
-
-  // Add rate limit headers
-  c.header('X-RateLimit-Limit', config.limit.toString());
-  c.header('X-RateLimit-Remaining', (config.limit - count - 1).toString());
-  c.header('X-RateLimit-Reset', Math.ceil((currentWindowStart + config.windowMs) / 1000).toString());
-
-  await next();
 });
+
+function matchPath(requestPath: string, pattern: string): boolean {
+  if (pattern === 'default') return true;
+
+  // Convert pattern to regex
+  const regexPattern = pattern
+    .replace(/[.+?^${}()|[\]\\]/g, '\\$&') // Escape special chars
+    .replace(/:([^/]+)/g, '([^/]+)'); // Replace :param with capture group
+
+  return new RegExp(`^${regexPattern}$`).test(requestPath);
+}

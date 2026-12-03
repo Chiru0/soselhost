@@ -4,7 +4,7 @@ import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import { HTTPException } from 'hono/http-exception';
 import { getDb, schema } from '../db/index.js';
-import { eq, and, desc } from 'drizzle-orm';
+import { eq, and, desc, sql } from 'drizzle-orm';
 import { randomUUID } from 'crypto';
 import { requirePermission } from '../auth/index.js';
 import type { CloudflareBindings } from '../types/env.js';
@@ -30,14 +30,15 @@ const updatePluginSchema = z.object({
   config: z.record(z.unknown()).optional(),
 });
 
+// Plugin Allowlist Management
+
 // List allowlist
 pluginRoutes.get('/allowlist', async (c) => {
   const user = c.get('user');
   requirePermission(user.role, 'plugins:read');
 
   const page = Math.max(1, parseInt(c.req.query('page') || '1'));
-  const pageSize = Math.min(100, Math.max(1, parseInt(c.req.query('pageSize') || '50')));
-
+  const pageSize = Math.min(100, Math.max(1, parseInt(c.req.query('pageSize') || '20')));
   const db = getDb(c.env);
 
   const [plugins, [{ count }]] = await Promise.all([
@@ -45,7 +46,7 @@ pluginRoutes.get('/allowlist', async (c) => {
       limit: pageSize,
       offset: (page - 1) * pageSize,
       orderBy: desc(schema.pluginAllowlist.createdAt),
-      with: { addedBy: { columns: { id: true, email: true } } },
+      with: { addedByUser: { columns: { id: true, email: true } } },
     }),
     db.select({ count: sql`count(*)` }).from(schema.pluginAllowlist),
   ]);
@@ -56,7 +57,7 @@ pluginRoutes.get('/allowlist', async (c) => {
   });
 });
 
-// Add to allowlist (admin only)
+// Add to allowlist
 pluginRoutes.post('/allowlist', zValidator('json', addToAllowlistSchema), async (c) => {
   const user = c.get('user');
   requirePermission(user.role, 'plugins:write');
@@ -64,13 +65,14 @@ pluginRoutes.post('/allowlist', zValidator('json', addToAllowlistSchema), async 
   const input = c.req.valid('json');
   const db = getDb(c.env);
 
-  // Verify plugin doesn't already exist
+  // Check if already exists
   const existing = await db.query.pluginAllowlist.findFirst({
     where: and(
       eq(schema.pluginAllowlist.name, input.name),
       eq(schema.pluginAllowlist.version, input.version)
     ),
   });
+
   if (existing) {
     throw new HTTPException(409, { message: 'Plugin version already in allowlist' });
   }
@@ -93,7 +95,7 @@ pluginRoutes.get('/allowlist/:pluginId', async (c) => {
 
   const plugin = await db.query.pluginAllowlist.findFirst({
     where: eq(schema.pluginAllowlist.id, pluginId),
-    with: { addedBy: { columns: { id: true, email: true } } },
+    with: { addedByUser: { columns: { id: true, email: true } } },
   });
 
   if (!plugin) {
@@ -111,11 +113,20 @@ pluginRoutes.delete('/allowlist/:pluginId', async (c) => {
   const pluginId = c.req.param('pluginId');
   const db = getDb(c.env);
 
-  // Check if any server uses this plugin
-  const usage = await db.query.serverPlugins.findFirst({
+  const plugin = await db.query.pluginAllowlist.findFirst({
+    where: eq(schema.pluginAllowlist.id, pluginId),
+  });
+
+  if (!plugin) {
+    throw new HTTPException(404, { message: 'Plugin not found' });
+  }
+
+  // Check if any server is using this plugin
+  const inUse = await db.query.serverPlugins.findFirst({
     where: eq(schema.serverPlugins.pluginId, pluginId),
   });
-  if (usage) {
+
+  if (inUse) {
     throw new HTTPException(409, { message: 'Plugin is installed on servers. Uninstall first.' });
   }
 
@@ -124,7 +135,9 @@ pluginRoutes.delete('/allowlist/:pluginId', async (c) => {
   return c.json({ success: true });
 });
 
-// List installed plugins for a server
+// Server Plugins
+
+// List server plugins
 pluginRoutes.get('/server/:serverId', async (c) => {
   const user = c.get('user');
   requirePermission(user.role, 'plugins:read');
@@ -134,7 +147,7 @@ pluginRoutes.get('/server/:serverId', async (c) => {
 
   const server = await db.query.servers.findFirst({
     where: eq(schema.servers.id, serverId),
-    with: { plugins: { with: { plugin: true } } },
+    columns: { id: true, ownerId: true },
   });
 
   if (!server) {
@@ -145,7 +158,12 @@ pluginRoutes.get('/server/:serverId', async (c) => {
     throw new HTTPException(403, { message: 'Not authorized' });
   }
 
-  return c.json({ plugins: server.plugins });
+  const plugins = await db.query.serverPlugins.findMany({
+    where: eq(schema.serverPlugins.serverId, serverId),
+    with: { plugin: true },
+  });
+
+  return c.json({ plugins });
 });
 
 // Install plugin on server
@@ -159,7 +177,7 @@ pluginRoutes.post('/server/:serverId', zValidator('json', installPluginSchema), 
 
   const server = await db.query.servers.findFirst({
     where: eq(schema.servers.id, serverId),
-    with: { currentHost: true },
+    with: { currentHost: true, lease: true },
   });
 
   if (!server) {
@@ -173,14 +191,19 @@ pluginRoutes.post('/server/:serverId', zValidator('json', installPluginSchema), 
   const plugin = await db.query.pluginAllowlist.findFirst({
     where: eq(schema.pluginAllowlist.id, pluginId),
   });
+
   if (!plugin) {
     throw new HTTPException(404, { message: 'Plugin not in allowlist' });
   }
 
   // Check if already installed
   const existing = await db.query.serverPlugins.findFirst({
-    where: and(eq(schema.serverPlugins.serverId, serverId), eq(schema.serverPlugins.pluginId, pluginId)),
+    where: and(
+      eq(schema.serverPlugins.serverId, serverId),
+      eq(schema.serverPlugins.pluginId, pluginId)
+    ),
   });
+
   if (existing) {
     throw new HTTPException(409, { message: 'Plugin already installed' });
   }
@@ -188,11 +211,11 @@ pluginRoutes.post('/server/:serverId', zValidator('json', installPluginSchema), 
   await db.insert(schema.serverPlugins).values({
     serverId,
     pluginId,
-    enabled,
+    enabled: enabled ?? true,
     config: config || {},
   });
 
-  // If server running, send install command to agent
+  // If server is running, send install command to agent
   if (server.status === 'running' && server.currentHostId && server.leaseToken) {
     const id = c.env.AGENT_SESSION.idFromName(server.currentHostId);
     const stub = c.env.AGENT_SESSION.get(id);
@@ -210,10 +233,10 @@ pluginRoutes.post('/server/:serverId', zValidator('json', installPluginSchema), 
           leaseToken: server.leaseToken,
           payload: {
             pluginId,
-            name: plugin.name,
-            version: plugin.version,
             sourceUrl: plugin.sourceUrl,
             sha256: plugin.sha256,
+            enabled: enabled ?? true,
+            config: config || {},
           },
         },
       }),
@@ -223,67 +246,67 @@ pluginRoutes.post('/server/:serverId', zValidator('json', installPluginSchema), 
   return c.json({ success: true }, 201);
 });
 
-// Update installed plugin
+// Update server plugin
 pluginRoutes.patch('/server/:serverId/:pluginId', zValidator('json', updatePluginSchema), async (c) => {
   const user = c.get('user');
   requirePermission(user.role, 'plugins:write');
 
   const serverId = c.req.param('serverId');
   const pluginId = c.req.param('pluginId');
-  const { enabled, config } = c.req.valid('json');
+  const input = c.req.valid('json');
   const db = getDb(c.env);
 
-  const server = await db.query.servers.findFirst({
-    where: eq(schema.servers.id, serverId),
-    with: { currentHost: true },
+  const serverPlugin = await db.query.serverPlugins.findFirst({
+    where: and(
+      eq(schema.serverPlugins.serverId, serverId),
+      eq(schema.serverPlugins.pluginId, pluginId)
+    ),
+    with: { server: { with: { currentHost: true, lease: true } } },
   });
 
-  if (!server) {
-    throw new HTTPException(404, { message: 'Server not found' });
-  }
-
-  if (user.role !== 'admin' && server.ownerId !== user.sub) {
-    throw new HTTPException(403, { message: 'Not authorized' });
-  }
-
-  const installed = await db.query.serverPlugins.findFirst({
-    where: and(eq(schema.serverPlugins.serverId, serverId), eq(schema.serverPlugins.pluginId, pluginId)),
-  });
-  if (!installed) {
+  if (!serverPlugin) {
     throw new HTTPException(404, { message: 'Plugin not installed on this server' });
   }
 
-  const updates: Record<string, unknown> = {};
-  if (enabled !== undefined) updates.enabled = enabled;
-  if (config !== undefined) updates.config = config;
+  if (user.role !== 'admin' && serverPlugin.server.ownerId !== user.sub) {
+    throw new HTTPException(403, { message: 'Not authorized' });
+  }
 
-  await db.update(schema.serverPlugins).set(updates).where(
-    and(eq(schema.serverPlugins.serverId, serverId), eq(schema.serverPlugins.pluginId, pluginId))
-  );
+  const [updated] = await db.update(schema.serverPlugins)
+    .set(input)
+    .where(and(
+      eq(schema.serverPlugins.serverId, serverId),
+      eq(schema.serverPlugins.pluginId, pluginId)
+    ))
+    .returning();
 
-  // If server running and enabled changed, send command
-  if (server.status === 'running' && server.currentHostId && server.leaseToken && enabled !== undefined) {
-    const id = c.env.AGENT_SESSION.idFromName(server.currentHostId);
+  // If server is running and config/enabled changed, send update command
+  if (serverPlugin.server.status === 'running' && serverPlugin.server.currentHostId && serverPlugin.server.leaseToken) {
+    const id = c.env.AGENT_SESSION.idFromName(serverPlugin.server.currentHostId);
     const stub = c.env.AGENT_SESSION.get(id);
     await stub.fetch('https://internal/agent/command', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Host-Id': server.currentHostId },
+      headers: { 'Content-Type': 'application/json', 'X-Host-Id': serverPlugin.server.currentHostId },
       body: JSON.stringify({
         type: 'command',
         messageId: randomUUID(),
         timestamp: new Date().toISOString(),
         payload: {
           commandId: randomUUID(),
-          action: enabled ? 'install_plugin' : 'uninstall_plugin',
+          action: 'install_plugin', // Reuse for update
           serverId,
-          leaseToken: server.leaseToken,
-          payload: { pluginId },
+          leaseToken: serverPlugin.server.leaseToken,
+          payload: {
+            pluginId,
+            enabled: updated.enabled,
+            config: updated.config,
+          },
         },
       }),
     });
   }
 
-  return c.json({ success: true });
+  return c.json({ plugin: updated });
 });
 
 // Uninstall plugin from server
@@ -295,33 +318,29 @@ pluginRoutes.delete('/server/:serverId/:pluginId', async (c) => {
   const pluginId = c.req.param('pluginId');
   const db = getDb(c.env);
 
-  const server = await db.query.servers.findFirst({
-    where: eq(schema.servers.id, serverId),
-    with: { currentHost: true },
+  const serverPlugin = await db.query.serverPlugins.findFirst({
+    where: and(
+      eq(schema.serverPlugins.serverId, serverId),
+      eq(schema.serverPlugins.pluginId, pluginId)
+    ),
+    with: { server: { with: { currentHost: true, lease: true } } },
   });
 
-  if (!server) {
-    throw new HTTPException(404, { message: 'Server not found' });
+  if (!serverPlugin) {
+    throw new HTTPException(404, { message: 'Plugin not installed on this server' });
   }
 
-  if (user.role !== 'admin' && server.ownerId !== user.sub) {
+  if (user.role !== 'admin' && serverPlugin.server.ownerId !== user.sub) {
     throw new HTTPException(403, { message: 'Not authorized' });
   }
 
-  const installed = await db.query.serverPlugins.findFirst({
-    where: and(eq(schema.serverPlugins.serverId, serverId), eq(schema.serverPlugins.pluginId, pluginId)),
-  });
-  if (!installed) {
-    throw new HTTPException(404, { message: 'Plugin not installed' });
-  }
-
-  // If running, send uninstall command first
-  if (server.status === 'running' && server.currentHostId && server.leaseToken) {
-    const id = c.env.AGENT_SESSION.idFromName(server.currentHostId);
+  // If running, send uninstall command
+  if (serverPlugin.server.status === 'running' && serverPlugin.server.currentHostId && serverPlugin.server.leaseToken) {
+    const id = c.env.AGENT_SESSION.idFromName(serverPlugin.server.currentHostId);
     const stub = c.env.AGENT_SESSION.get(id);
     await stub.fetch('https://internal/agent/command', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Host-Id': server.currentHostId },
+      headers: { 'Content-Type': 'application/json', 'X-Host-Id': serverPlugin.server.currentHostId },
       body: JSON.stringify({
         type: 'command',
         messageId: randomUUID(),
@@ -330,16 +349,17 @@ pluginRoutes.delete('/server/:serverId/:pluginId', async (c) => {
           commandId: randomUUID(),
           action: 'uninstall_plugin',
           serverId,
-          leaseToken: server.leaseToken,
+          leaseToken: serverPlugin.server.leaseToken,
           payload: { pluginId },
         },
       }),
     });
   }
 
-  await db.delete(schema.serverPlugins).where(
-    and(eq(schema.serverPlugins.serverId, serverId), eq(schema.serverPlugins.pluginId, pluginId))
-  );
+  await db.delete(schema.serverPlugins).where(and(
+    eq(schema.serverPlugins.serverId, serverId),
+    eq(schema.serverPlugins.pluginId, pluginId)
+  ));
 
   return c.json({ success: true });
 });

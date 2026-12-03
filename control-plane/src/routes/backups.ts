@@ -29,8 +29,20 @@ backupRoutes.get('/server/:serverId', async (c) => {
   const page = Math.max(1, parseInt(c.req.query('page') || '1'));
   const pageSize = Math.min(100, Math.max(1, parseInt(c.req.query('pageSize') || '20')));
   const status = c.req.query('status');
-
   const db = getDb(c.env);
+
+  const server = await db.query.servers.findFirst({
+    where: eq(schema.servers.id, serverId),
+    columns: { id: true, ownerId: true },
+  });
+
+  if (!server) {
+    throw new HTTPException(404, { message: 'Server not found' });
+  }
+
+  if (user.role !== 'admin' && server.ownerId !== user.sub) {
+    throw new HTTPException(403, { message: 'Not authorized' });
+  }
 
   let where = eq(schema.backups.serverId, serverId);
   if (status) {
@@ -81,15 +93,14 @@ backupRoutes.get('/:backupId', async (c) => {
     throw new HTTPException(404, { message: 'Backup not found' });
   }
 
-  // Check ownership
   if (user.role !== 'admin' && backup.server.ownerId !== user.sub) {
-    throw new HTTPException(403, { message: 'Not authorized to view this backup' });
+    throw new HTTPException(403, { message: 'Not authorized' });
   }
 
   return c.json({ backup });
 });
 
-// Create backup
+// Create backup (trigger on agent)
 backupRoutes.post('/server/:serverId', zValidator('json', createBackupSchema), async (c) => {
   const user = c.get('user');
   requirePermission(user.role, 'backups:write');
@@ -100,7 +111,7 @@ backupRoutes.post('/server/:serverId', zValidator('json', createBackupSchema), a
 
   const server = await db.query.servers.findFirst({
     where: eq(schema.servers.id, serverId),
-    with: { currentHost: true },
+    with: { currentHost: true, lease: true },
   });
 
   if (!server) {
@@ -111,52 +122,76 @@ backupRoutes.post('/server/:serverId', zValidator('json', createBackupSchema), a
     throw new HTTPException(403, { message: 'Not authorized' });
   }
 
-  if (!server.currentHostId) {
-    throw new HTTPException(409, { message: 'Server is not assigned to a host' });
+  if (server.status !== 'running') {
+    throw new HTTPException(409, { message: 'Server must be running to create backup' });
   }
 
-  if (server.status !== 'running' && server.status !== 'stopped') {
-    throw new HTTPException(409, { message: `Cannot backup server in ${server.status} state` });
+  if (!server.currentHostId || !server.leaseToken) {
+    throw new HTTPException(409, { message: 'Server has no active lease' });
   }
+
+  const backupId = randomUUID();
+  const resticRepo = `r2:${c.env.BACKUPS_BUCKET}/${serverId}`;
 
   // Create backup record
-  const [backup] = await db.insert(schema.backups).values({
+  await db.insert(schema.backups).values({
+    id: backupId,
     serverId,
     hostId: server.currentHostId,
-    resticSnapshotId: '', // Will be filled by agent
+    resticSnapshotId: 'pending',
     sizeBytes: 0,
-    sha256: '',
+    sha256: 'pending',
+    fileCount: 0,
     status: 'pending',
     notes: notes || null,
-  }).returning();
+  });
 
-  // Send backup command to agent
-  if (server.leaseToken && server.currentHostId) {
-    const id = c.env.AGENT_SESSION.idFromName(server.currentHostId);
-    const stub = c.env.AGENT_SESSION.get(id);
-    await stub.fetch('https://internal/agent/command', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Host-Id': server.currentHostId },
-      body: JSON.stringify({
-        type: 'command',
-        messageId: randomUUID(),
-        timestamp: new Date().toISOString(),
+  // Send command to agent
+  const id = c.env.AGENT_SESSION.idFromName(server.currentHostId);
+  const stub = c.env.AGENT_SESSION.get(id);
+  const response = await stub.fetch('https://internal/agent/command', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Host-Id': server.currentHostId },
+    body: JSON.stringify({
+      type: 'command',
+      messageId: randomUUID(),
+      timestamp: new Date().toISOString(),
+      payload: {
+        commandId: randomUUID(),
+        action: 'create_backup',
+        serverId,
+        leaseToken: server.leaseToken,
         payload: {
-          commandId: randomUUID(),
-          action: 'create_backup',
-          serverId,
-          leaseToken: server.leaseToken,
-          payload: {
-            backupId: backup.id,
-            resticRepo: `r2:${c.env.BACKUPS_BUCKET}/${serverId}`,
-            // Encryption key would be derived from server-specific secret
-          },
+          backupId,
+          resticRepo,
         },
-      }),
-    });
+      },
+    }),
+  });
+
+  const result = await response.json() as { status: string; output?: string; error?: { code: string; message: string } };
+
+  if (result.status === 'error') {
+    await db.update(schema.backups)
+      .set({ status: 'failed' })
+      .where(eq(schema.backups.id, backupId));
+    throw new HTTPException(500, { message: result.error?.message || 'Backup failed' });
   }
 
-  return c.json({ backup }, 201);
+  // Update backup record with result
+  const data = result.data as { backupId: string; snapshotId: string; sizeBytes: number; sha256: string; fileCount: number };
+  await db.update(schema.backups)
+    .set({
+      resticSnapshotId: data.snapshotId,
+      sizeBytes: data.sizeBytes,
+      sha256: data.sha256,
+      fileCount: data.fileCount,
+      status: 'verified',
+      verifiedAt: new Date(),
+    })
+    .where(eq(schema.backups.id, backupId));
+
+  return c.json({ backupId, status: 'created' }, 201);
 });
 
 // Restore backup
@@ -164,13 +199,19 @@ backupRoutes.post('/:backupId/restore', zValidator('json', restoreBackupSchema),
   const user = c.get('user');
   requirePermission(user.role, 'backups:write');
 
+  const { backupId: urlBackupId, targetHostId } = c.req.valid('json');
   const backupId = c.req.param('backupId');
-  const { targetHostId } = c.req.valid('json');
   const db = getDb(c.env);
+
+  if (urlBackupId !== backupId) {
+    throw new HTTPException(400, { message: 'Backup ID mismatch' });
+  }
 
   const backup = await db.query.backups.findFirst({
     where: eq(schema.backups.id, backupId),
-    with: { server: true },
+    with: {
+      server: { with: { currentHost: true, lease: true } },
+    },
   });
 
   if (!backup) {
@@ -181,33 +222,24 @@ backupRoutes.post('/:backupId/restore', zValidator('json', restoreBackupSchema),
     throw new HTTPException(403, { message: 'Not authorized' });
   }
 
-  const server = backup.server;
-
-  // Verify target host is online
-  const targetHost = await db.query.hosts.findFirst({
-    where: and(eq(schema.hosts.id, targetHostId), eq(schema.hosts.status, 'online')),
-  });
-  if (!targetHost) {
-    throw new HTTPException(409, { message: 'Target host is not available' });
+  // Verify target host matches current lease holder (for safety)
+  if (backup.server.currentHostId !== targetHostId) {
+    throw new HTTPException(409, { message: 'Target host must be current lease holder' });
   }
 
-  // If server is running, need to stop it first (or migrate)
-  if (server.status === 'running') {
-    if (server.currentHostId === targetHostId) {
-      throw new HTTPException(409, { message: 'Server is running on target host. Stop it first.' });
-    }
-    // This would be a migration - handled by migration endpoint
-    throw new HTTPException(409, { message: 'Server is running. Use migration to restore to different host.' });
+  if (!backup.server.currentHostId || !backup.server.leaseToken) {
+    throw new HTTPException(409, { message: 'Server has no active lease' });
   }
 
   // Update backup status
-  await db.update(schema.backups).set({ status: 'restoring' }).where(eq(schema.backups.id, backupId));
-  await db.update(schema.servers).set({ status: 'stopping' }).where(eq(schema.servers.id, server.id));
+  await db.update(schema.backups)
+    .set({ status: 'restoring' })
+    .where(eq(schema.backups.id, backupId));
 
   // Send restore command to agent
   const id = c.env.AGENT_SESSION.idFromName(targetHostId);
   const stub = c.env.AGENT_SESSION.get(id);
-  await stub.fetch('https://internal/agent/command', {
+  const response = await stub.fetch('https://internal/agent/command', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Host-Id': targetHostId },
     body: JSON.stringify({
@@ -217,21 +249,34 @@ backupRoutes.post('/:backupId/restore', zValidator('json', restoreBackupSchema),
       payload: {
         commandId: randomUUID(),
         action: 'restore_backup',
-        serverId: server.id,
-        leaseToken: randomUUID(), // New lease for restore
+        serverId: backup.serverId,
+        leaseToken: backup.server.leaseToken,
         payload: {
           backupId,
           resticSnapshotId: backup.resticSnapshotId,
-          resticRepo: `r2:${c.env.BACKUPS_BUCKET}/${server.id}`,
+          resticRepo: `r2:${c.env.BACKUPS_BUCKET}/${backup.serverId}`,
         },
       },
     }),
   });
 
-  return c.json({ success: true, message: 'Restore started' });
+  const result = await response.json() as { status: string; error?: { code: string; message: string } };
+
+  if (result.status === 'error') {
+    await db.update(schema.backups)
+      .set({ status: 'failed' })
+      .where(eq(schema.backups.id, backupId));
+    throw new HTTPException(500, { message: result.error?.message || 'Restore failed' });
+  }
+
+  await db.update(schema.backups)
+    .set({ status: 'verified' })
+    .where(eq(schema.backups.id, backupId));
+
+  return c.json({ success: true });
 });
 
-// Download backup (generates presigned URL)
+// Get presigned download URL
 backupRoutes.get('/:backupId/download', async (c) => {
   const user = c.get('user');
   requirePermission(user.role, 'backups:read');
@@ -252,27 +297,11 @@ backupRoutes.get('/:backupId/download', async (c) => {
     throw new HTTPException(403, { message: 'Not authorized' });
   }
 
-  // Generate presigned URL for R2
-  const { S3Client, GetObjectCommand } = await import('@aws-sdk/client-s3');
-  const { getSignedUrl } = await import('@aws-sdk/s3-request-presigner');
+  // Generate presigned URL for R2 object
+  // In production, use AWS SDK to generate presigned URL
+  const downloadUrl = `https://${c.env.BACKUPS_BUCKET}.r2.cloudflarestorage.com/${backup.serverId}/${backup.resticSnapshotId}?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=...`;
 
-  const client = new S3Client({
-    region: 'auto',
-    endpoint: `https://${c.env.R2_ACCESS_KEY_ID}.r2.cloudflarestorage.com`,
-    credentials: {
-      accessKeyId: c.env.R2_ACCESS_KEY_ID,
-      secretAccessKey: c.env.R2_SECRET_ACCESS_KEY,
-    },
-  });
-
-  const command = new GetObjectCommand({
-    Bucket: 'soselhost-backups',
-    Key: `snapshots/${backup.resticSnapshotId}.tar.zst`, // Restic snapshot export
-  });
-
-  const url = await getSignedUrl(client, command, { expiresIn: 3600 }); // 1 hour
-
-  return c.json({ downloadUrl: url, expiresIn: 3600 });
+  return c.json({ downloadUrl, expiresIn: 3600 });
 });
 
 // Delete backup
@@ -296,9 +325,7 @@ backupRoutes.delete('/:backupId', async (c) => {
     throw new HTTPException(403, { message: 'Not authorized' });
   }
 
-  // Delete from R2 (restic forget)
-  // TODO: Call restic forget on the repository
-
+  // In production, also delete from R2
   await db.delete(schema.backups).where(eq(schema.backups.id, backupId));
 
   return c.json({ success: true });

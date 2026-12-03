@@ -1,45 +1,52 @@
 // Audit Log Routes
 import { Hono } from 'hono';
+import { zValidator } from '@hono/zod-validator';
+import { z } from 'zod';
 import { HTTPException } from 'hono/http-exception';
 import { getDb, schema } from '../db/index.js';
-import { eq, and, desc, sql, gte, lte } from 'drizzle-orm';
+import { eq, and, desc, gte, lte, sql } from 'drizzle-orm';
 import { requirePermission } from '../auth/index.js';
 import type { CloudflareBindings } from '../types/env.js';
 
 const auditRoutes = new Hono<{ Bindings: CloudflareBindings }>();
 
-// List audit logs (admin only)
-auditRoutes.get('/', async (c) => {
+const auditQuerySchema = z.object({
+  page: z.coerce.number().int().positive().default(1),
+  pageSize: z.coerce.number().int().positive().max(100).default(20),
+  userId: z.string().uuid().optional(),
+  hostId: z.string().uuid().optional(),
+  serverId: z.string().uuid().optional(),
+  action: z.string().optional(),
+  result: z.enum(['success', 'failure', 'denied']).optional(),
+  startDate: z.string().datetime().optional(),
+  endDate: z.string().datetime().optional(),
+});
+
+// List audit logs
+auditRoutes.get('/', zValidator('query', auditQuerySchema), async (c) => {
   const user = c.get('user');
   requirePermission(user.role, 'audit:read');
 
-  const page = Math.max(1, parseInt(c.req.query('page') || '1'));
-  const pageSize = Math.min(500, Math.max(1, parseInt(c.req.query('pageSize') || '50')));
-  const userId = c.req.query('userId');
-  const hostId = c.req.query('hostId');
-  const serverId = c.req.query('serverId');
-  const action = c.req.query('action');
-  const result = c.req.query('result');
-  const startDate = c.req.query('startDate');
-  const endDate = c.req.query('endDate');
-
+  const query = c.req.valid('query');
   const db = getDb(c.env);
 
-  let where = undefined;
+  const conditions = [];
 
-  if (userId) where = where ? and(where, eq(schema.auditLogs.userId, userId)) : eq(schema.auditLogs.userId, userId);
-  if (hostId) where = where ? and(where, eq(schema.auditLogs.hostId, hostId)) : eq(schema.auditLogs.hostId, hostId);
-  if (serverId) where = where ? and(where, eq(schema.auditLogs.serverId, serverId)) : eq(schema.auditLogs.serverId, serverId);
-  if (action) where = where ? and(where, eq(schema.auditLogs.action, action)) : eq(schema.auditLogs.action, action);
-  if (result) where = where ? and(where, eq(schema.auditLogs.result, result)) : eq(schema.auditLogs.result, result);
-  if (startDate) where = where ? and(where, gte(schema.auditLogs.timestamp, new Date(startDate))) : gte(schema.auditLogs.timestamp, new Date(startDate));
-  if (endDate) where = where ? and(where, lte(schema.auditLogs.timestamp, new Date(endDate))) : lte(schema.auditLogs.timestamp, new Date(endDate));
+  if (query.userId) conditions.push(eq(schema.auditLogs.userId, query.userId));
+  if (query.hostId) conditions.push(eq(schema.auditLogs.hostId, query.hostId));
+  if (query.serverId) conditions.push(eq(schema.auditLogs.serverId, query.serverId));
+  if (query.action) conditions.push(eq(schema.auditLogs.action, query.action));
+  if (query.result) conditions.push(eq(schema.auditLogs.result, query.result));
+  if (query.startDate) conditions.push(gte(schema.auditLogs.timestamp, new Date(query.startDate)));
+  if (query.endDate) conditions.push(lte(schema.auditLogs.timestamp, new Date(query.endDate)));
+
+  const where = conditions.length > 0 ? and(...conditions) : undefined;
 
   const [logs, [{ count }]] = await Promise.all([
     db.query.auditLogs.findMany({
       where,
-      limit: pageSize,
-      offset: (page - 1) * pageSize,
+      limit: query.pageSize,
+      offset: (query.page - 1) * query.pageSize,
       orderBy: desc(schema.auditLogs.timestamp),
       with: {
         user: { columns: { id: true, email: true } },
@@ -52,20 +59,21 @@ auditRoutes.get('/', async (c) => {
 
   return c.json({
     data: logs,
-    pagination: { page, pageSize, total: Number(count), totalPages: Math.ceil(Number(count) / pageSize) },
+    pagination: {
+      page: query.page,
+      pageSize: query.pageSize,
+      total: Number(count),
+      totalPages: Math.ceil(Number(count) / query.pageSize),
+    },
   });
 });
 
-// Get audit log details
+// Get single audit log
 auditRoutes.get('/:logId', async (c) => {
   const user = c.get('user');
   requirePermission(user.role, 'audit:read');
 
   const logId = parseInt(c.req.param('logId'));
-  if (isNaN(logId)) {
-    throw new HTTPException(400, { message: 'Invalid log ID' });
-  }
-
   const db = getDb(c.env);
 
   const log = await db.query.auditLogs.findFirst({
@@ -84,7 +92,7 @@ auditRoutes.get('/:logId', async (c) => {
   return c.json({ log });
 });
 
-// Export audit logs (CSV)
+// Export audit logs as CSV
 auditRoutes.get('/export/csv', async (c) => {
   const user = c.get('user');
   requirePermission(user.role, 'audit:read');
@@ -93,13 +101,14 @@ auditRoutes.get('/export/csv', async (c) => {
   const startDate = c.req.query('startDate');
   const endDate = c.req.query('endDate');
   const limit = Math.min(10000, Math.max(1, parseInt(c.req.query('limit') || '1000')));
-
   const db = getDb(c.env);
 
-  let where = undefined;
-  if (serverId) where = eq(schema.auditLogs.serverId, serverId);
-  if (startDate) where = where ? and(where, gte(schema.auditLogs.timestamp, new Date(startDate))) : gte(schema.auditLogs.timestamp, new Date(startDate));
-  if (endDate) where = where ? and(where, lte(schema.auditLogs.timestamp, new Date(endDate))) : lte(schema.auditLogs.timestamp, new Date(endDate));
+  const conditions = [];
+  if (serverId) conditions.push(eq(schema.auditLogs.serverId, serverId));
+  if (startDate) conditions.push(gte(schema.auditLogs.timestamp, new Date(startDate)));
+  if (endDate) conditions.push(lte(schema.auditLogs.timestamp, new Date(endDate)));
+
+  const where = conditions.length > 0 ? and(...conditions) : undefined;
 
   const logs = await db.query.auditLogs.findMany({
     where,
@@ -113,16 +122,16 @@ auditRoutes.get('/export/csv', async (c) => {
   });
 
   // Generate CSV
-  const headers = ['ID', 'Timestamp', 'User', 'Host', 'Server', 'Action', 'Result', 'IP'];
-  const rows = logs.map(l => [
-    l.id,
-    l.timestamp.toISOString(),
-    l.user?.email || 'system',
-    l.host?.name || '-',
-    l.server?.name || '-',
-    l.action,
-    l.result,
-    l.ip || '-',
+  const headers = ['Timestamp', 'User', 'Host', 'Server', 'Action', 'Result', 'IP', 'Payload'];
+  const rows = logs.map(log => [
+    log.timestamp.toISOString(),
+    log.user?.email || 'system',
+    log.host?.name || '',
+    log.server?.name || '',
+    log.action,
+    log.result,
+    log.ip || '',
+    JSON.stringify(log.payload || {}),
   ]);
 
   const csv = [headers.join(','), ...rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(','))].join('\n');

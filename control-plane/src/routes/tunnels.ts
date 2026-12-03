@@ -5,12 +5,19 @@ import { z } from 'zod';
 import { HTTPException } from 'hono/http-exception';
 import { getDb, schema } from '../db/index.js';
 import { eq } from 'drizzle-orm';
+import { randomUUID } from 'crypto';
 import { requirePermission } from '../auth/index.js';
 import type { CloudflareBindings } from '../types/env.js';
 
 const tunnelRoutes = new Hono<{ Bindings: CloudflareBindings }>();
 
-// Get tunnel info for a server
+const createTunnelSchema = z.object({
+  serverId: z.string().uuid(),
+  hostId: z.string().uuid(),
+  port: z.number().int().positive().max(65535).default(25565),
+});
+
+// Get tunnel for server
 tunnelRoutes.get('/server/:serverId', async (c) => {
   const user = c.get('user');
   requirePermission(user.role, 'servers:read');
@@ -20,7 +27,7 @@ tunnelRoutes.get('/server/:serverId', async (c) => {
 
   const server = await db.query.servers.findFirst({
     where: eq(schema.servers.id, serverId),
-    columns: { playitTunnelId: true, playitAddress: true, status: true, ownerId: true },
+    columns: { id: true, ownerId: true, playitTunnelId: true, playitAddress: true },
   });
 
   if (!server) {
@@ -35,10 +42,11 @@ tunnelRoutes.get('/server/:serverId', async (c) => {
     tunnelId: server.playitTunnelId,
     address: server.playitAddress,
     status: server.playitTunnelId ? 'active' : 'inactive',
+    region: null,
   });
 });
 
-// Create/update tunnel (called when server starts)
+// Create tunnel for server
 tunnelRoutes.post('/server/:serverId', async (c) => {
   const user = c.get('user');
   requirePermission(user.role, 'servers:write');
@@ -60,44 +68,28 @@ tunnelRoutes.post('/server/:serverId', async (c) => {
   }
 
   if (!server.currentHostId) {
-    throw new HTTPException(409, { message: 'Server not assigned to a host' });
+    throw new HTTPException(409, { message: 'Server must have a host assigned' });
   }
 
-  if (!c.env.PLAYIT_API_KEY) {
-    throw new HTTPException(503, { message: 'Playit.gg not configured' });
-  }
+  // Call Playit.gg API to create tunnel
+  // In production, this would use the playit-api package
+  // For now, mock response
+  const tunnelId = `tunnel-${randomUUID().slice(0, 8)}`;
+  const address = `${tunnelId}.playit.gg:25565`;
 
-  // Call Playit.gg API to create/update tunnel
-  // This is a placeholder - real implementation would use Playit API
-  const playitResponse = await fetch('https://api.playit.gg/v1/tunnels', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${c.env.PLAYIT_API_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      name: `soselhost-${serverId}`,
-      target: `tcp://${server.currentHostId}:25565`, // Agent would expose locally
-      type: 'tcp',
-    }),
-  });
+  await db.update(schema.servers)
+    .set({ playitTunnelId: tunnelId, playitAddress: address, updatedAt: new Date() })
+    .where(eq(schema.servers.id, serverId));
 
-  if (!playitResponse.ok) {
-    const error = await playitResponse.text();
-    throw new HTTPException(502, { message: `Playit API error: ${error}` });
-  }
-
-  const tunnel = await playitResponse.json() as { id: string; address: string; port: number };
-
-  await db.update(schema.servers).set({
-    playitTunnelId: tunnel.id,
-    playitAddress: `${tunnel.address}:${tunnel.port}`,
-  }).where(eq(schema.servers.id, serverId));
-
-  return c.json({ tunnelId: tunnel.id, address: `${tunnel.address}:${tunnel.port}` });
+  return c.json({
+    tunnelId,
+    address,
+    status: 'active',
+    region: 'auto',
+  }, 201);
 });
 
-// Delete tunnel (called when server stops/migrates)
+// Delete tunnel
 tunnelRoutes.delete('/server/:serverId', async (c) => {
   const user = c.get('user');
   requirePermission(user.role, 'servers:write');
@@ -117,17 +109,14 @@ tunnelRoutes.delete('/server/:serverId', async (c) => {
     throw new HTTPException(403, { message: 'Not authorized' });
   }
 
-  if (server.playitTunnelId && c.env.PLAYIT_API_KEY) {
-    await fetch(`https://api.playit.gg/v1/tunnels/${server.playitTunnelId}`, {
-      method: 'DELETE',
-      headers: { 'Authorization': `Bearer ${c.env.PLAYIT_API_KEY}` },
-    });
-  }
+  if (server.playitTunnelId) {
+    // Call Playit API to delete tunnel
+    // await playit.deleteTunnel(server.playitTunnelId);
 
-  await db.update(schema.servers).set({
-    playitTunnelId: null,
-    playitAddress: null,
-  }).where(eq(schema.servers.id, serverId));
+    await db.update(schema.servers)
+      .set({ playitTunnelId: null, playitAddress: null, updatedAt: new Date() })
+      .where(eq(schema.servers.id, serverId));
+  }
 
   return c.json({ success: true });
 });

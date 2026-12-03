@@ -18,13 +18,25 @@ const startMigrationSchema = z.object({
 // List migrations for a server
 migrationRoutes.get('/server/:serverId', async (c) => {
   const user = c.get('user');
-  requirePermission(user.role, 'servers:read');
+  requirePermission(user.role, 'servers:migrate');
 
   const serverId = c.req.param('serverId');
   const page = Math.max(1, parseInt(c.req.query('page') || '1'));
   const pageSize = Math.min(100, Math.max(1, parseInt(c.req.query('pageSize') || '20')));
-
   const db = getDb(c.env);
+
+  const server = await db.query.servers.findFirst({
+    where: eq(schema.servers.id, serverId),
+    columns: { id: true, ownerId: true },
+  });
+
+  if (!server) {
+    throw new HTTPException(404, { message: 'Server not found' });
+  }
+
+  if (user.role !== 'admin' && server.ownerId !== user.sub) {
+    throw new HTTPException(403, { message: 'Not authorized' });
+  }
 
   const [migrations, [{ count }]] = await Promise.all([
     db.query.migrations.findMany({
@@ -50,7 +62,7 @@ migrationRoutes.get('/server/:serverId', async (c) => {
 // Get migration details
 migrationRoutes.get('/:migrationId', async (c) => {
   const user = c.get('user');
-  requirePermission(user.role, 'servers:read');
+  requirePermission(user.role, 'servers:migrate');
 
   const migrationId = c.req.param('migrationId');
   const db = getDb(c.env);
@@ -61,7 +73,7 @@ migrationRoutes.get('/:migrationId', async (c) => {
       server: { columns: { id: true, name: true, ownerId: true } },
       fromHost: { columns: { id: true, name: true } },
       toHost: { columns: { id: true, name: true } },
-      backup: { columns: { id: true, resticSnapshotId: true, sizeBytes: true, createdAt: true } },
+      backup: { columns: { id: true, resticSnapshotId: true, createdAt: true } },
     },
   });
 
@@ -76,7 +88,7 @@ migrationRoutes.get('/:migrationId', async (c) => {
   return c.json({ migration });
 });
 
-// Start manual migration
+// Start migration
 migrationRoutes.post('/server/:serverId', zValidator('json', startMigrationSchema), async (c) => {
   const user = c.get('user');
   requirePermission(user.role, 'servers:migrate');
@@ -87,7 +99,7 @@ migrationRoutes.post('/server/:serverId', zValidator('json', startMigrationSchem
 
   const server = await db.query.servers.findFirst({
     where: eq(schema.servers.id, serverId),
-    with: { currentHost: true },
+    with: { currentHost: true, lease: true },
   });
 
   if (!server) {
@@ -107,30 +119,29 @@ migrationRoutes.post('/server/:serverId', zValidator('json', startMigrationSchem
   }
 
   if (server.currentHostId === targetHostId) {
-    throw new HTTPException(400, { message: 'Target host is the current host' });
+    throw new HTTPException(400, { message: 'Target host is already the current host' });
   }
 
-  // Verify target host
   const targetHost = await db.query.hosts.findFirst({
     where: and(eq(schema.hosts.id, targetHostId), eq(schema.hosts.status, 'online')),
   });
+
   if (!targetHost) {
-    throw new HTTPException(409, { message: 'Target host is not online' });
+    throw new HTTPException(404, { message: 'Target host not found or not online' });
   }
 
-  // Check for existing active migration
-  const existingMigration = await db.query.migrations.findFirst({
-    where: and(
-      eq(schema.migrations.serverId, serverId),
-      sql`${schema.migrations.status} IN ('pending', 'preparing', 'backing_up', 'transferring', 'restoring', 'starting')`
-    ),
+  // Check if target host has capacity (simplified)
+  const runningOnTarget = await db.query.servers.findMany({
+    where: and(eq(schema.servers.currentHostId, targetHostId), eq(schema.servers.status, 'running')),
   });
-  if (existingMigration) {
-    throw new HTTPException(409, { message: 'Migration already in progress' });
+
+  if (runningOnTarget.length >= 5) { // Max 5 servers per host
+    throw new HTTPException(503, { message: 'Target host at capacity' });
   }
+
+  const migrationId = randomUUID();
 
   // Create migration record
-  const migrationId = randomUUID();
   await db.insert(schema.migrations).values({
     id: migrationId,
     serverId,
@@ -141,13 +152,10 @@ migrationRoutes.post('/server/:serverId', zValidator('json', startMigrationSchem
     currentStep: 'Initializing migration',
   });
 
-  // Update server status
-  await db.update(schema.servers).set({ status: 'migrating' }).where(eq(schema.servers.id, serverId));
-
-  // Start migration via MigrationCoordinator Durable Object
-  const coordId = c.env.MIGRATION_COORDINATOR.idFromName(serverId);
-  const coord = c.env.MIGRATION_COORDINATOR.get(coordId);
-  await coord.fetch('https://internal/migration/start', {
+  // Start migration via Durable Object
+  const id = c.env.MIGRATION_COORDINATOR.idFromName(migrationId);
+  const stub = c.env.MIGRATION_COORDINATOR.get(id);
+  await stub.fetch('https://internal/migration/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -155,6 +163,7 @@ migrationRoutes.post('/server/:serverId', zValidator('json', startMigrationSchem
       serverId,
       fromHostId: server.currentHostId,
       toHostId: targetHostId,
+      backupId: null, // Will be created during migration
     }),
   });
 
@@ -164,7 +173,7 @@ migrationRoutes.post('/server/:serverId', zValidator('json', startMigrationSchem
 // Get migration status (real-time via WebSocket, but also REST)
 migrationRoutes.get('/:migrationId/status', async (c) => {
   const user = c.get('user');
-  requirePermission(user.role, 'servers:read');
+  requirePermission(user.role, 'servers:migrate');
 
   const migrationId = c.req.param('migrationId');
   const db = getDb(c.env);
@@ -182,19 +191,33 @@ migrationRoutes.get('/:migrationId/status', async (c) => {
     throw new HTTPException(403, { message: 'Not authorized' });
   }
 
-  // Also get real-time status from Durable Object if in progress
+  // Also get real-time status from Durable Object
+  const coordId = c.env.MIGRATION_COORDINATOR.idFromName(migrationId);
+  const stub = c.env.MIGRATION_COORDINATOR.get(coordId);
   let realTimeStatus = null;
-  if (['preparing', 'backing_up', 'transferring', 'restoring', 'starting'].includes(migration.status)) {
-    const coordId = c.env.MIGRATION_COORDINATOR.idFromName(migration.serverId);
-    const coord = c.env.MIGRATION_COORDINATOR.get(coordId);
-    const response = await coord.fetch(`https://internal/migration/${migrationId}/status`);
+  try {
+    const response = await stub.fetch('https://internal/migration/' + migrationId + '/status');
     realTimeStatus = await response.json();
+  } catch {
+    // Ignore, use DB status
   }
 
-  return c.json({ migration, realTimeStatus });
+  return c.json({
+    migration: realTimeStatus || migration,
+    estimatedTimeRemainingSec: realTimeStatus ? calculateEstimatedTime(realTimeStatus) : null,
+  });
 });
 
-// Cancel migration (only if not too far along)
+function calculateEstimatedTime(migration: { progress: number; startedAt: number; status: string }): number | null {
+  if (migration.status === 'completed' || migration.status === 'failed') return 0;
+  if (migration.progress === 0) return null;
+
+  const elapsed = Date.now() - migration.startedAt;
+  const totalEstimated = elapsed / (migration.progress / 100);
+  return Math.round((totalEstimated - elapsed) / 1000);
+}
+
+// Cancel migration
 migrationRoutes.post('/:migrationId/cancel', async (c) => {
   const user = c.get('user');
   requirePermission(user.role, 'servers:migrate');
@@ -204,7 +227,7 @@ migrationRoutes.post('/:migrationId/cancel', async (c) => {
 
   const migration = await db.query.migrations.findFirst({
     where: eq(schema.migrations.id, migrationId),
-    with: { server: { columns: { ownerId: true, status: true } } },
+    with: { server: { columns: { ownerId: true } } },
   });
 
   if (!migration) {
@@ -220,9 +243,9 @@ migrationRoutes.post('/:migrationId/cancel', async (c) => {
   }
 
   // Cancel via Durable Object
-  const coordId = c.env.MIGRATION_COORDINATOR.idFromName(migration.serverId);
-  const coord = c.env.MIGRATION_COORDINATOR.get(coordId);
-  await coord.fetch(`https://internal/migration/${migrationId}/cancel`, { method: 'POST' });
+  const id = c.env.MIGRATION_COORDINATOR.idFromName(migrationId);
+  const stub = c.env.MIGRATION_COORDINATOR.get(id);
+  await stub.fetch('https://internal/migration/' + migrationId + '/cancel', { method: 'POST' });
 
   return c.json({ success: true });
 });
